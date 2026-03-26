@@ -1,0 +1,74 @@
+#!/bin/bash
+#SBATCH --job-name=cmh_chunks
+#SBATCH --partition=medium
+#SBATCH --time=12:00:00
+#SBATCH --mem=16G
+#SBATCH --cpus-per-task=2
+#SBATCH --output=cmh_chunks_%A_%a.out
+#SBATCH --error=cmh_chunks_%A_%a.err
+#SBATCH --array=0-999%12
+
+set -euo pipefail
+
+cd /private/groups/kaylab/popoolation2/populations/cmh/syncs
+
+set +u
+source /private/groups/kaylab/aschjeld/setup_conda.sh
+conda activate popoolation2
+set -u
+
+export LC_ALL=C
+export LANG=C
+
+POP2="/private/groups/kaylab/popoolation2/populations/popoolation2_1201"
+CHUNKDIR="/private/groups/kaylab/popoolation2/populations/cmh/syncs/cmh_chunks"
+OUTDIR="/private/groups/kaylab/popoolation2/populations/cmh/syncs/cmh_chunk_results"
+mkdir -p "$OUTDIR"
+
+mapfile -t CHUNKS < <(ls "$CHUNKDIR"/pw4p8.chunk.* 2>/dev/null | sort)
+
+NCHUNKS=${#CHUNKS[@]}
+TASK_ID=${SLURM_ARRAY_TASK_ID}
+
+if (( TASK_ID >= NCHUNKS )); then
+  echo "Task $TASK_ID >= number of chunks ($NCHUNKS); exiting."
+  exit 0
+fi
+
+INFILE="${CHUNKS[$TASK_ID]}"
+BASE=$(basename "$INFILE")
+OUTFILE="$OUTDIR/${BASE}.cmh"
+
+echo "HOST=$(hostname)"
+echo "TASK_ID=$TASK_ID"
+echo "INFILE=$INFILE"
+echo "OUTFILE=$OUTFILE"
+echo "START=$(date)"
+
+# skip if already finished and non-empty
+if [[ -s "$OUTFILE" ]]; then
+  echo "Output exists and is non-empty; skipping."
+  exit 0
+fi
+
+# temp space
+WORKTMP="${SLURM_TMPDIR:-/data/tmp/${USER}_cmh_${SLURM_JOB_ID}_${SLURM_ARRAY_TASK_ID}}"
+mkdir -p "$WORKTMP"
+
+cp "$INFILE" "$WORKTMP/input.sync"
+
+pushd "$WORKTMP" >/dev/null
+
+perl "$POP2/cmh-test.pl" \
+  --input input.sync \
+  --output result.cmh \
+  --min-count 6 \
+  --min-coverage 50 \
+  --max-coverage 200 \
+  --population 1-2,3-4,5-6,7-8
+
+popd >/dev/null
+
+mv "$WORKTMP/result.cmh" "$OUTFILE"
+
+echo "DONE $(date)"
