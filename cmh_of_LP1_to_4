@@ -1,0 +1,192 @@
+suppressPackageStartupMessages({
+  library(data.table)   # fast file reading and table manipulation
+  library(ggplot2)      # plotting
+})
+
+
+# PATHS
+
+CMHFILE <- "/private/groups/kaylab/popoolation2/populations/cmh/syncs/cmh_plots/CMH_4pops_all_sites.tsv.gz"
+# gzipped CMH results table; expected to contain at least CHR, POS, logP, and probably sig_FDR
+
+FAI     <- "/private/groups/kaylab/popoolation2/populations/gi/refgenome.fai"
+# reference genome index file used to define scaffold lengths and shared genomic axis
+
+OUTDIR  <- "/private/groups/kaylab/popoolation2/populations/cmh/syncs/cmh_plots"
+# directory where output plots will be written
+
+# -----------------------------
+# READ REFERENCE .fai
+# -----------------------------
+cat("Reading reference genome index (.fai)...\n")
+fai <- fread(FAI, header = FALSE)
+# read the .fai with no header
+
+setnames(fai, c("CHR","LEN","OFFSET0","LINEBASES","LINEWIDTH"))
+# rename columns:
+# CHR        scaffold name
+# LEN        scaffold length
+# OFFSET0    byte offset in fasta file
+# LINEBASES  bases per fasta line
+# LINEWIDTH  bytes per fasta line
+
+# order scaffolds largest -> smallest, matching your earlier approach
+setorder(fai, -LEN, CHR)
+# sort scaffolds by descending size, then by name
+# this determines the x-axis scaffold order in the Manhattan plot
+
+# make numeric cumulative offsets safely
+fai[, offset := cumsum(as.numeric(shift(LEN, fill = 0)))]
+# offset = starting cumulative coordinate of each scaffold on the shared axis
+# shift(LEN, fill = 0) moves scaffold lengths down by one row so cumsum gives
+# start positions rather than end positions
+
+fai[, end := offset + LEN]
+# end coordinate of each scaffold on the cumulative axis
+
+fai[, mid := offset + LEN/2]
+# midpoint of each scaffold; used for x-axis labels
+
+fai[, scaffold_index := .I]
+# integer index of each scaffold after sorting; used for alternating colors
+
+cat("Loaded", nrow(fai), "scaffolds\n")
+cat("Genome end:", max(fai$end), "\n")
+# prints total number of scaffolds and total cumulative genome length
+
+# -----------------------------
+# READ CMH
+# -----------------------------
+cat("Reading CMH table...\n")
+cmh <- fread(cmd = paste("zcat", shQuote(CMHFILE)))
+# reads the gzipped CMH table by streaming through zcat
+
+cat("Rows:", nrow(cmh), "\n")
+cat("Columns:", paste(names(cmh), collapse = ", "), "\n")
+# shows how many genomic sites/tests are in the table and what columns exist
+
+# drop old BPcum and rebuild from shared axis
+cmh[, BPcum := NULL]
+# removes any existing cumulative-position column so it can be rebuilt consistently
+
+# merge in the shared scaffold order/offsets
+cmh <- merge(
+  cmh,
+  fai[, .(CHR, LEN, offset, end, mid, scaffold_index)],
+  by = "CHR",
+  all.x = TRUE,
+  sort = FALSE
+)
+# joins scaffold length/order information onto each CMH row using CHR
+
+# check for scaffolds missing from the .fai
+missing_chr <- unique(cmh[is.na(offset), CHR])
+if (length(missing_chr) > 0) {
+  stop("These scaffolds were in the CMH file but not in the .fai:\n",
+       paste(missing_chr, collapse = ", "))
+}
+# stops if the CMH file contains scaffold names not found in the reference index
+
+# rebuild cumulative position on the shared axis
+cmh[, BPcum := POS + offset]
+# cumulative genomic position = within-scaffold position + scaffold start offset
+
+# make alternating colors by scaffold
+cmh[, colgrp := scaffold_index %% 2]
+# assigns scaffolds to alternating groups 0/1 so neighboring scaffolds plot in different greys
+
+# -----------------------------
+# AXIS LABELS
+# -----------------------------
+axis_df <- unique(fai[, .(CHR, mid, LEN, scaffold_index)])
+# one row per scaffold for labeling the x-axis
+
+# optional: label all scaffolds, or just the larger ones
+# labeling every scaffold can be unreadable with 2000+ scaffolds
+# choose ONE of the following:
+
+LABEL_ALL <- FALSE
+# if TRUE, all scaffolds get labels; if FALSE, only larger ones do
+
+if (LABEL_ALL) {
+  axis_use <- axis_df
+} else {
+  # label only larger scaffolds; adjust as needed
+  axis_use <- axis_df[LEN >= 1000000]
+}
+# currently labels only scaffolds at least 1 Mb long
+
+# -----------------------------
+# SIGNIFICANCE THRESHOLDS
+# -----------------------------
+bonf_line <- -log10(0.05 / nrow(cmh))
+cat("Bonferroni line:", bonf_line, "\n")
+# genome-wide Bonferroni threshold:
+# alpha = 0.05 divided by number of tests (number of rows in cmh)
+# plotted on y-axis as -log10(p)
+
+# FDR line is not a single horizontal line unless you derive a cutoff
+fdr_sig <- cmh[sig_FDR == TRUE]
+# subset rows already marked significant by your FDR procedure
+
+fdr_line <- if (nrow(fdr_sig) > 0) min(fdr_sig$logP) else NA_real_
+# defines a visual FDR cutoff as the smallest logP among FDR-significant sites
+# this works as a plotting aid, but note that FDR is not inherently one universal fixed line
+
+# -----------------------------
+# PLOT
+# -----------------------------
+cat("Plotting Manhattan...\n")
+
+p <- ggplot(cmh, aes(x = BPcum, y = logP, color = factor(colgrp))) +
+  geom_point(size = 0.35, alpha = 0.75) +
+  # plot each site as a point, using cumulative position and -log10(p)
+
+  scale_color_manual(values = c("0" = "grey35", "1" = "grey65"), guide = "none") +
+  # alternate scaffold colors for readability
+
+  scale_x_continuous(
+    breaks = axis_use$mid,
+    labels = axis_use$CHR,
+    expand = c(0.002, 0.002)
+  ) +
+  # put scaffold labels at scaffold midpoints
+
+  geom_hline(yintercept = bonf_line, linetype = "dashed", linewidth = 0.4) +
+  # dashed horizontal line = Bonferroni genome-wide significance threshold
+
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor.x = element_blank(),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1, size = 6)
+  ) +
+  # rotate x labels so scaffold names fit
+
+  labs(
+    x = "Scaffold",
+    y = expression(-log[10](p)),
+    title = "CMH across 4 populations"
+  )
+
+if (!is.na(fdr_line)) {
+  p <- p + geom_hline(yintercept = fdr_line, linetype = "dotted", linewidth = 0.4)
+}
+# adds dotted line at the inferred FDR cutoff, if at least one FDR-significant site exists
+
+pdf(file.path(OUTDIR, "CMH_4pops_manhattan_shared_axis_labeled.pdf"),
+    width = 16, height = 6, useDingbats = FALSE)
+print(p)
+dev.off()
+# write PDF version
+
+png(file.path(OUTDIR, "CMH_4pops_manhattan_shared_axis_labeled.png"),
+    width = 3200, height = 1200, res = 200)
+print(p)
+dev.off()
+# write PNG version
+
+cat("Wrote:\n")
+cat(file.path(OUTDIR, "CMH_4pops_manhattan_shared_axis_labeled.pdf"), "\n")
+cat(file.path(OUTDIR, "CMH_4pops_manhattan_shared_axis_labeled.png"), "\n")
+# print output filenames
